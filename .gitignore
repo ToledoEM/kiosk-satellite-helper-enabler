@@ -2,3 +2,4 @@ devices.toml
 logs/
 .DS_Store
 _dev/
+local.toml
