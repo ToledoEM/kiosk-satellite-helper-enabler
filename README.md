@@ -17,18 +17,18 @@ uv run enable_update_helper.py
 
 `devices.toml` is git-ignored, so your addresses stay out of the repo.
 
-![Dry run against two kiosks, every step OK](img/cli1.png)
+![Dry run against two kiosks, every step OK](img/cli2.png)
 
 ## Options
 
 | Option | What it does |
 |---|---|
 | `--toml PATH` | Read devices from another TOML file. Default: `devices.toml` next to the script. |
-| `--scan [CIDR]` | Ignore the TOML and scan for kiosks. Default: the local /24. |
+| `--scan [CIDR]` | Ignore the TOML and port-scan for kiosks instead of using mDNS. Default: the local /24. |
 | `--dry-run` | Check the kiosk page, ADB port and connection, then disconnect. The helper is not started. |
 | `--log-dir DIR` | Log location. Default: `logs/` next to the script. |
 
-With no `devices.toml`, or no `[[device]]` entries, the script scans the local /24. A scan keeps only hosts whose port 2324 page is titled `Kiosk Satellite Remote`, so other Android devices with ADB open are left alone.
+With no `devices.toml`, or no `[[device]]` entries, the script finds kiosks over mDNS. Each kiosk advertises `_kiosk-satellite._tcp.local` with its name, version and admin port when Remote Administration and "Find other kiosks" are enabled in Kiosk Satellite, so the answer comes back in about 3 seconds. mDNS stays on the local subnet. If nothing answers, the script falls back to scanning the local /24, which keeps only hosts whose port 2324 page is titled `Kiosk Satellite Remote`, so other Android devices with ADB open are left alone.
 
 ## Per device
 
