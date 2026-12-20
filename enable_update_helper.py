@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["rich"]
+# dependencies = ["rich", "zeroconf"]
 # ///
 """Start the Kiosk Satellite update helper on every Echo over network ADB.
 
@@ -18,6 +18,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import tomllib
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -28,9 +29,11 @@ from pathlib import Path
 from rich.console import Console
 from rich.live import Live
 from rich.table import Table
+from zeroconf import IPVersion, ServiceBrowser, Zeroconf
 
 HERE = Path(__file__).resolve().parent
 UI_PORT = 2324
+MDNS_TYPE = "_kiosk-satellite._tcp.local."
 KIOSK_TITLE = "Kiosk Satellite Remote"
 HELPER_CMD = "content read --uri content://me.jxl.kiosk_satellite.update-helper/start | sh"
 STEPS = ["kiosk", "adb port", "connect", "start", "verify", "disconnect"]
@@ -38,6 +41,7 @@ ENABLE_ADB_HINT = (
     "network ADB not enabled. On the Echo enable Developer options > ADB debugging "
     "(network ADB); if the port stays closed run `adb tcpip 5555` once over USB"
 )
+HELPER_PROC = "ks-update-helper"
 UNAUTH_HINT = "accept the RSA debugging prompt on the Echo screen (tick Always allow)"
 
 
@@ -46,6 +50,9 @@ class Device:
     name: str
     ip: str
     adb_port: int = 5555
+    ui_port: int = UI_PORT
+    helper_was: str = ""  # "running" / "stopped" before this run, "" = unknown
+    helper: str = ""  # text for the table column
     status: dict[str, str] = field(default_factory=dict)  # step -> OK/FAIL/SKIP
     error: str = ""
 
@@ -73,9 +80,9 @@ def port_open(ip: str, port: int, timeout: float = 2.0) -> bool:
         return False
 
 
-def is_kiosk(ip: str, timeout: float = 3.0) -> tuple[bool, str]:
+def is_kiosk(ip: str, port: int = UI_PORT, timeout: float = 3.0) -> tuple[bool, str]:
     try:
-        with urllib.request.urlopen(f"http://{ip}:{UI_PORT}/", timeout=timeout) as r:
+        with urllib.request.urlopen(f"http://{ip}:{port}/", timeout=timeout) as r:
             body = r.read(8192).decode("utf-8", "replace")
     except Exception as e:  # noqa: BLE001
         return False, f"{type(e).__name__}: {e}"
@@ -124,6 +131,42 @@ def scan(cidr: str, log: Log) -> list[Device]:
     return found
 
 
+def discover(log: Log, timeout: float = 3.0) -> list[Device]:
+    """Find kiosks advertising _kiosk-satellite._tcp over mDNS."""
+    names: list[str] = []
+
+    class Listener:
+        def add_service(self, zc, type_, name):  # noqa: ANN001
+            names.append(name)
+
+        def update_service(self, zc, type_, name):  # noqa: ANN001
+            pass
+
+        def remove_service(self, zc, type_, name):  # noqa: ANN001
+            pass
+
+    log.write(f"mdns: browsing {MDNS_TYPE} for {timeout:.0f}s")
+    zc = Zeroconf()
+    try:
+        browser = ServiceBrowser(zc, MDNS_TYPE, Listener())
+        time.sleep(timeout)
+        browser.cancel()
+        found = []
+        for name in dict.fromkeys(names):
+            info = zc.get_service_info(MDNS_TYPE, name, timeout=2000)
+            addrs = info.parsed_addresses(IPVersion.V4Only) if info else []
+            if not addrs:
+                log.write(f"mdns {name}: no IPv4 address, skipped")
+                continue
+            txt = {k.decode(): (v or b"").decode("utf-8", "replace") for k, v in info.properties.items()}
+            port = int(txt["port"]) if txt.get("port", "").isdigit() else info.port or UI_PORT
+            log.write(f"mdns {addrs[0]}:{port} name={txt.get('name')!r} version={txt.get('version')}")
+            found.append(Device(name=txt.get("name") or name.split(".")[0], ip=addrs[0], ui_port=port))
+        return found
+    finally:
+        zc.close()
+
+
 def load_toml(path: Path) -> list[Device]:
     if not path.exists():
         return []
@@ -152,8 +195,8 @@ def process(dev: Device, dry_run: bool, log: Log, refresh) -> None:
         refresh()
 
     opened = False
-    ok, info = is_kiosk(dev.ip)
-    if not step("kiosk", ok, info, f"Kiosk Satellite UI not reachable on :{UI_PORT} ({info})"):
+    ok, info = is_kiosk(dev.ip, dev.ui_port)
+    if not step("kiosk", ok, info, f"Kiosk Satellite UI not reachable on :{dev.ui_port} ({info})"):
         return skip_rest("kiosk")
     if not step("adb port", port_open(dev.ip, dev.adb_port), f"{dev.serial}", ENABLE_ADB_HINT):
         return skip_rest("adb port")
@@ -167,6 +210,14 @@ def process(dev: Device, dry_run: bool, log: Log, refresh) -> None:
         return skip_rest("connect")
     opened = not was_connected
 
+    # A running helper is a shell-owned process named ks-update-helper-<uid>.
+    rc, out = adb("-s", dev.serial, "shell", "ps -A")
+    if rc == 0:
+        dev.helper_was = "running" if HELPER_PROC in out else "stopped"
+        dev.helper = "[green]running[/]" if dev.helper_was == "running" else "[bold red]NOT RUNNING[/]"
+    log.write(f"[{dev.name}] helper process: {dev.helper_was or 'unknown'}")
+    refresh()
+
     if dry_run:
         dev.status["start"] = dev.status["verify"] = "SKIP"
         log.write(f"[{dev.name}] dry-run: helper command not sent")
@@ -177,8 +228,9 @@ def process(dev: Device, dry_run: bool, log: Log, refresh) -> None:
         if step("start", good, out.splitlines()[-1] if out else "", f"helper start failed: {out or 'no output'}"):
             rc, out = adb("-s", dev.serial, "shell", HELPER_CMD, timeout=30)
             log.write(f"[{dev.name}] verify output: {out!r}")
-            step("verify", rc == 0 and re.search(r"\bready\b", out, re.I) is not None,
-                 out.splitlines()[0] if out else "", f"helper not ready on second check: {out or 'no output'}")
+            if step("verify", rc == 0 and re.search(r"\bready\b", out, re.I) is not None,
+                    out.splitlines()[0] if out else "", f"helper not ready on second check: {out or 'no output'}"):
+                dev.helper = "[yellow]enabled now[/]" if dev.helper_was == "stopped" else "[green]running[/]"
         else:
             dev.status["verify"] = "SKIP"
 
@@ -193,14 +245,15 @@ def process(dev: Device, dry_run: bool, log: Log, refresh) -> None:
 
 def render(devs: list[Device]) -> Table:
     t = Table(title="Kiosk Satellite update helper")
-    for col in ["Device", "IP", *STEPS, "Result"]:
+    for col in ["Device", "IP", *STEPS[:3], "helper", *STEPS[3:], "Result"]:
         t.add_column(col)
     style = {"OK": "[green]✔[/]", "FAIL": "[red]✘[/]", "SKIP": "[dim]-[/]"}
     for d in devs:
         failed = any(v == "FAIL" for v in d.status.values())
         done = all(s in d.status for s in STEPS)
         result = "[red]FAIL[/]" if failed else ("[green]OK[/]" if done else "[yellow]...[/]")
-        t.add_row(d.name, d.ip, *[style.get(d.status.get(s, ""), "") for s in STEPS], result)
+        cells = [style.get(d.status.get(s, ""), "") for s in STEPS]
+        t.add_row(d.name, d.ip, *cells[:3], d.helper, *cells[3:], result)
     return t
 
 
@@ -229,10 +282,13 @@ def main() -> int:
     else:
         devs = load_toml(args.toml)
         if not devs:
-            cidr = local_cidr()
-            console.print(f"No devices in {args.toml}; scanning {cidr}")
-            with console.status(f"Scanning {cidr}..."):
-                devs = scan(cidr, log)
+            with console.status(f"No devices in {args.toml}; looking for kiosks over mDNS..."):
+                devs = discover(log)
+            if not devs:
+                cidr = local_cidr()
+                console.print(f"No kiosks answered over mDNS; falling back to scanning {cidr}")
+                with console.status(f"Scanning {cidr}..."):
+                    devs = scan(cidr, log)
     if not devs:
         msg = "no Kiosk Satellite devices found"
         log.write(f"FATAL {msg}")
@@ -247,6 +303,12 @@ def main() -> int:
     bad = [d for d in devs if any(v == "FAIL" for v in d.status.values())]
     log.write(f"done ok={len(devs) - len(bad)} failed={len(bad)}")
     console.print(f"log: {log.path}")
+    for d in devs:
+        if d.helper_was == "stopped" and d not in bad:
+            if args.dry_run:
+                console.print(f"[bold red]NEEDS TO BE ENABLED[/] {d.name} ({d.ip}): update helper is not running. Run without --dry-run to start it.")
+            else:
+                console.print(f"[yellow]ENABLED NOW[/] {d.name} ({d.ip}): update helper was not running.")
     if bad:
         for d in bad:
             console.print(f"[red]FAILED[/] {d.name} ({d.ip}): {d.error}")

@@ -1,5 +1,6 @@
 # Copy to devices.toml and edit. adb_port is optional (default 5555).
-# If devices.toml has no [[device]] entries the script scans the local /24 instead.
+# If devices.toml has no [[device]] entries the script discovers kiosks over mDNS
+# (needs Remote Administration + "Find other kiosks" on each kiosk), then falls back to a /24 scan.
 
 [[device]]
 name = "Kitchen kiosk"
